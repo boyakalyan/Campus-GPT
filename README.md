@@ -16,7 +16,7 @@ AI-powered web app for Sathyabama University students.
 cd campus-gpt
 npm install
 cp .env.example .env.local
-# Add your API keys in .env.local
+# Add your OpenAI API key in .env.local
 npm run dev
 ```
 
@@ -25,12 +25,12 @@ Open http://localhost:3000
 ## Tech
 
 - Next.js 15/16 + Tailwind
-- Multi AI: Grok → OpenAI → Gemini fallback
+- OpenAI API with the gpt-4o-mini model
 - Lucide icons
 
 ## Notes for Submission
 
 - UI matches the provided design (sidebar, cards, chat)
 - All major pages are navigable
-- Real AI works after adding at least one API key
+- AI features work after setting `OPENAI_API_KEY` in `.env.local`
 - Resume / Mock / Career have working UI + demo flow

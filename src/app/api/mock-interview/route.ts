@@ -1,17 +1,63 @@
 import { NextRequest, NextResponse } from "next/server";
-import { askAI, AIMessage } from "@/lib/ai";
+import {
+  AIServiceError,
+  askAI,
+  getAIErrorDetails,
+  type AIMessage,
+} from "@/lib/ai";
+
+type RequestBody = {
+  action?: unknown;
+  payload?: unknown;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function parseAIJSON(content: string): unknown {
+  const cleaned = content.replace(/```json/g, "").replace(/```/g, "").trim();
+  try {
+    return JSON.parse(cleaned) as unknown;
+  } catch {
+    throw new AIServiceError(
+      "invalid_response",
+      502,
+      "The AI service returned an unexpected response. Please try again."
+    );
+  }
+}
 
 export async function POST(req: NextRequest) {
+  let body: RequestBody;
   try {
-    const body = await req.json();
-    const { action, payload } = body;
+    body = (await req.json()) as RequestBody;
+  } catch {
+    return NextResponse.json({ error: "Invalid JSON request" }, { status: 400 });
+  }
 
-    let systemPrompt = "";
-    let userPrompt = "";
+  if (!isRecord(body) || !isRecord(body.payload)) {
+    return NextResponse.json(
+      { error: "A valid action and payload are required" },
+      { status: 400 }
+    );
+  }
 
-    if (action === "start_interview") {
-      const { role, level, type, difficulty, jobDescription } = payload;
-      systemPrompt = `You are an expert technical interviewer conducting a mock interview.
+  const { action, payload } = body;
+  if (
+    action !== "start_interview" &&
+    action !== "submit_answer" &&
+    action !== "generate_report"
+  ) {
+    return NextResponse.json({ error: "Invalid action" }, { status: 400 });
+  }
+
+  let systemPrompt = "";
+  let userPrompt = "";
+
+  if (action === "start_interview") {
+    const { role, level, type, difficulty, jobDescription } = payload;
+    systemPrompt = `You are an expert technical interviewer conducting a mock interview.
 Role: ${role}
 Experience Level: ${level}
 Interview Type: ${type}
@@ -24,12 +70,10 @@ Return ONLY a valid JSON object matching this structure:
 {
   "question": "The interview question string"
 }`;
-      userPrompt = "Start the interview and give me the first question.";
-    } else if (action === "submit_answer") {
-      const { role, level, type, difficulty, history, currentAnswer } = payload;
-      // history is an array of { question: string, answer: string }
-      
-      systemPrompt = `You are an expert technical interviewer.
+    userPrompt = "Start the interview and give me the first question.";
+  } else if (action === "submit_answer") {
+    const { role, level, type, difficulty, history, currentAnswer } = payload;
+    systemPrompt = `You are an expert technical interviewer.
 Role: ${role}, Level: ${level}, Type: ${type}, Difficulty: ${difficulty}.
 
 The candidate has just answered the current question. 
@@ -43,10 +87,10 @@ Return ONLY a valid JSON object matching this structure:
   "question": "The next interview question"
 }`;
 
-      userPrompt = `Previous History:\n${JSON.stringify(history)}\n\nCandidate's latest answer to the last question:\n"${currentAnswer}"\n\nEvaluate the answer and provide the next question.`;
-    } else if (action === "generate_report") {
-      const { role, level, type, history } = payload;
-      systemPrompt = `You are an expert technical interviewer evaluating a completed mock interview.
+    userPrompt = `Previous History:\n${JSON.stringify(history)}\n\nCandidate's latest answer to the last question:\n"${currentAnswer}"\n\nEvaluate the answer and provide the next question.`;
+  } else {
+    const { role, level, type, history } = payload;
+    systemPrompt = `You are an expert technical interviewer evaluating a completed mock interview.
 Role: ${role}, Level: ${level}, Type: ${type}.
 
 Review the entire interview transcript (questions and the candidate's answers).
@@ -62,35 +106,25 @@ Return ONLY a valid JSON object matching this structure:
   "topicsToImprove": ["topic 1", "topic 2"],
   "advice": "Short preparation advice..."
 }`;
-      userPrompt = `Interview Transcript:\n${JSON.stringify(history)}\n\nGenerate the final report.`;
-    } else {
-      return NextResponse.json({ error: "Invalid action" }, { status: 400 });
-    }
+    userPrompt = `Interview Transcript:\n${JSON.stringify(history)}\n\nGenerate the final report.`;
+  }
 
-    const messages: AIMessage[] = [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt },
-    ];
+  const messages: AIMessage[] = [
+    { role: "system", content: systemPrompt },
+    { role: "user", content: userPrompt },
+  ];
 
+  try {
     const result = await askAI(messages);
-    
-    // Clean up potential markdown formatting
-    let content = result.content;
-    content = content.replace(/```json/g, "").replace(/```/g, "").trim();
-    
-    try {
-      const parsed = JSON.parse(content);
-      return NextResponse.json({ data: parsed, provider: result.provider });
-    } catch (e) {
-      console.error("Failed to parse AI JSON response:", content);
-      return NextResponse.json({ error: "Failed to parse AI response" }, { status: 500 });
-    }
-
-  } catch (error: any) {
-    console.error("Mock Interview API error:", error);
+    return NextResponse.json({
+      data: parseAIJSON(result.content),
+      provider: result.provider,
+    });
+  } catch (error: unknown) {
+    const details = getAIErrorDetails(error, "Mock Interview API");
     return NextResponse.json(
-      { error: error.message || "AI request failed" },
-      { status: 500 }
+      { error: details.error },
+      { status: details.status }
     );
   }
 }

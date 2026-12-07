@@ -72,6 +72,11 @@ export default function ResumePage() {
           body: JSON.stringify({ action: "analyze_job", payload: { jobDescription: profile.jobDescription } })
         });
         const analyzeData = await analyzeRes.json();
+        if (!analyzeRes.ok || analyzeData.error) {
+          throw new Error(
+            analyzeData.error || "Unable to analyze the job description. Please try again."
+          );
+        }
         if (analyzeData.data) {
           analysis = analyzeData.data;
           setJobAnalysis(analysis);

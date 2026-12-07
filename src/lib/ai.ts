@@ -1,162 +1,201 @@
-/**
- * Multi-provider AI service
- * Order: Gemini → OpenAI → Grok
- * Add your keys in .env.local
- */
+const OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions";
+const OPENAI_MODEL = "gpt-4o-mini";
+const REQUEST_TIMEOUT_MS = 20_000;
 
 export type AIMessage = {
   role: "system" | "user" | "assistant";
   content: string;
 };
 
-type Provider = "grok" | "openai" | "gemini";
+export type AIChatMode = "fast" | "thinking";
 
-async function callGrok(messages: AIMessage[], temperature = 0.5): Promise<string> {
-  const key = process.env.GROK_API_KEY;
-  if (!key) throw new Error("GROK_API_KEY missing");
+type AIErrorCode =
+  | "missing_api_key"
+  | "invalid_api_key"
+  | "quota_exceeded"
+  | "permission_denied"
+  | "network_error"
+  | "timeout"
+  | "server_error"
+  | "invalid_response"
+  | "upstream_error"
+  | "request_failed";
 
-  const res = await fetch("https://api.x.ai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${key}`,
-    },
-    body: JSON.stringify({
-      model: "grok-2-latest",
-      messages,
-      temperature,
-      stream: false,
-    }),
-  });
-
-  if (!res.ok) throw new Error(`Grok error: ${res.status}`);
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content || "No response from Grok";
+export class AIServiceError extends Error {
+  constructor(
+    readonly code: AIErrorCode,
+    readonly status: number,
+    readonly userMessage: string,
+    readonly upstreamStatus?: number,
+    readonly requestId?: string
+  ) {
+    super(userMessage);
+    this.name = "AIServiceError";
+  }
 }
 
-async function callOpenAI(messages: AIMessage[], temperature = 0.5): Promise<string> {
+type ChatCompletionResponse = {
+  choices?: Array<{
+    message?: {
+      content?: string | null;
+    };
+  }>;
+};
+
+async function callOpenAI(
+  messages: AIMessage[],
+  temperature: number
+): Promise<string> {
   const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new Error("OPENAI_API_KEY missing");
-
-  const res = await fetch("https://api.openai.com/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${key}`,
-    },
-    body: JSON.stringify({
-      model: "gpt-4o-mini",
-      messages,
-      temperature,
-    }),
-  });
-
-  if (!res.ok) throw new Error(`OpenAI error: ${res.status}`);
-  const data = await res.json();
-  return data.choices?.[0]?.message?.content || "No response from OpenAI";
-}
-
-async function callGemini(messages: AIMessage[], temperature = 0.5): Promise<string> {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) throw new Error("GEMINI_API_KEY missing");
-
-  const contents = messages
-    .filter((m) => m.role !== "system")
-    .map((m) => ({
-      role: m.role === "assistant" ? "model" : "user",
-      parts: [{ text: m.content }],
-    }));
-
-  const systemInstruction = messages.find((m) => m.role === "system")?.content;
-
-  // Use confirmed working models, placing the fastest/most stable first.
-  const models = [
-    "gemini-3.5-flash",        // very fast (~2s)
-    "gemini-3.6-flash",        // fast, but sometimes hits 429 or takes >8s
-    "gemini-3.5-flash-lite",   // fallback
-  ];
-
-  let lastError = "";
-  for (const model of models) {
-    // 12s timeout: enough to reply, but doesn't hang forever
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
-
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${key}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          signal: controller.signal,
-          body: JSON.stringify({
-            contents,
-            systemInstruction: systemInstruction
-              ? { parts: [{ text: systemInstruction }] }
-              : undefined,
-            generationConfig: { temperature },
-          }),
-        }
-      );
-
-      clearTimeout(timeoutId);
-
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return text;
-      } else {
-        lastError = `Gemini (${model}) error: ${res.status}`;
-      }
-    } catch (e: any) {
-      clearTimeout(timeoutId);
-      lastError = e.name === "AbortError" ? `Gemini (${model}) timed out` : e.message;
-    }
+  if (!key) {
+    throw new AIServiceError(
+      "missing_api_key",
+      503,
+      "The AI assistant is not configured yet. Please contact the site administrator."
+    );
   }
 
-  throw new Error(lastError || "All Gemini models failed");
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+
+  try {
+    response = await fetch(OPENAI_ENDPOINT, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${key}`,
+      },
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: OPENAI_MODEL,
+        messages,
+        temperature,
+      }),
+    });
+  } catch {
+    if (controller.signal.aborted) {
+      throw new AIServiceError(
+        "timeout",
+        504,
+        "The AI service took too long to respond. Please try again."
+      );
+    }
+
+    throw new AIServiceError(
+      "network_error",
+      503,
+      "Unable to connect to the AI service. Please check your connection and try again."
+    );
+  } finally {
+    clearTimeout(timeoutId);
+  }
+
+  const requestId = response.headers.get("x-request-id") ?? undefined;
+  if (!response.ok) {
+    if (response.status === 401) {
+      throw new AIServiceError(
+        "invalid_api_key",
+        503,
+        "The AI service is temporarily unavailable due to a configuration issue. Please contact the site administrator.",
+        response.status,
+        requestId
+      );
+    }
+
+    if (response.status === 403) {
+      throw new AIServiceError(
+        "permission_denied",
+        503,
+        "The AI service is not authorized to process this request. Please contact the site administrator.",
+        response.status,
+        requestId
+      );
+    }
+
+    if (response.status === 429) {
+      throw new AIServiceError(
+        "quota_exceeded",
+        429,
+        "The AI service has reached its usage limit. Please try again later.",
+        response.status,
+        requestId
+      );
+    }
+
+    if (response.status >= 500) {
+      throw new AIServiceError(
+        "server_error",
+        502,
+        "The AI service is temporarily unavailable. Please try again shortly.",
+        response.status,
+        requestId
+      );
+    }
+
+    throw new AIServiceError(
+      "upstream_error",
+      502,
+      "The AI request could not be completed. Please try again.",
+      response.status,
+      requestId
+    );
+  }
+
+  let data: ChatCompletionResponse;
+  try {
+    data = (await response.json()) as ChatCompletionResponse;
+  } catch {
+    throw new AIServiceError(
+      "invalid_response",
+      502,
+      "The AI service returned an unexpected response. Please try again."
+    );
+  }
+
+  const content = data.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) {
+    throw new AIServiceError(
+      "invalid_response",
+      502,
+      "The AI service returned an empty response. Please try again."
+    );
+  }
+
+  return content;
 }
 
-const providers: { name: Provider; fn: (m: AIMessage[], temp: number) => Promise<string> }[] =
-  [
-    { name: "gemini", fn: callGemini },
-    { name: "openai", fn: callOpenAI },
-    { name: "grok", fn: callGrok },
-  ];
+export function getAIErrorDetails(error: unknown, context: string): {
+  error: string;
+  status: number;
+} {
+  if (error instanceof AIServiceError) {
+    console.error(`${context} failed`, {
+      code: error.code,
+      status: error.status,
+      upstreamStatus: error.upstreamStatus,
+      requestId: error.requestId,
+    });
+    return { error: error.userMessage, status: error.status };
+  }
 
-/**
- * Ask AI with automatic fallback
- * chatMode "fast"     → temperature 0.4 (snappy, concise)
- * chatMode "thinking" → temperature 0.8 (more exploration, depth)
- */
+  console.error(`${context} failed`, {
+    code: "request_failed",
+    errorName: error instanceof Error ? error.name : "UnknownError",
+  });
+  return {
+    error: "The AI request could not be completed. Please try again.",
+    status: 500,
+  };
+}
+
 export async function askAI(
   messages: AIMessage[],
-  options?: { preferred?: Provider; chatMode?: "fast" | "thinking" }
+  options?: { chatMode?: AIChatMode }
 ): Promise<{ content: string; provider: string }> {
   const temperature = options?.chatMode === "thinking" ? 0.8 : 0.4;
-
-  const order = options?.preferred
-    ? [
-        providers.find((p) => p.name === options.preferred)!,
-        ...providers.filter((p) => p.name !== options.preferred),
-      ]
-    : providers;
-
-  const errors: string[] = [];
-
-  for (const provider of order) {
-    try {
-      const content = await provider.fn(messages, temperature);
-      return { content, provider: provider.name };
-    } catch (err: any) {
-      errors.push(`${provider.name}: ${err.message}`);
-      console.warn(`Provider ${provider.name} failed:`, err.message);
-    }
-  }
-
-  throw new Error(
-    `All AI providers failed.\n${errors.join("\n")}\n\nPlease check your API keys in .env.local`
-  );
+  const content = await callOpenAI(messages, temperature);
+  return { content, provider: "openai" };
 }
 
 // Sathyabama system prompt for College Assistant
